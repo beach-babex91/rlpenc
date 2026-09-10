@@ -1,9 +1,13 @@
-//! RLP encoding for nested byte arrays.
+//! RLP encoding and decoding for nested byte arrays.
 //!
 //! Byte strings are memoised in a `HashMap` index so repeated payloads
 //! inside one list only get encoded once.
 
 use std::collections::HashMap;
+
+pub mod hexutil;
+
+pub use hexutil::{parse, to_hex};
 
 /// A single RLP item: either a byte string or a list of items.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,4 +112,81 @@ impl Encoder {
     pub fn memo_len(&self) -> usize {
         self.memo.len()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    Empty,
+    Truncated,
+    NonCanonical,
+}
+
+pub fn decode(input: &[u8]) -> Result<Item, DecodeError> {
+    let (item, used) = decode_at(input)?;
+    if used != input.len() {
+        return Err(DecodeError::Truncated);
+    }
+    Ok(item)
+}
+
+fn decode_at(input: &[u8]) -> Result<(Item, usize), DecodeError> {
+    let first = *input.first().ok_or(DecodeError::Empty)?;
+    match first {
+        0x00..=0x7f => Ok((Item::Bytes(vec![first]), 1)),
+        0x80..=0xb7 => {
+            let len = (first - 0x80) as usize;
+            let body = take(input, 1, len)?;
+            if len == 1 && body[0] < 0x80 {
+                return Err(DecodeError::NonCanonical);
+            }
+            Ok((Item::Bytes(body.to_vec()), 1 + len))
+        }
+        0xb8..=0xbf => {
+            let width = (first - 0xb7) as usize;
+            let len = read_len(input, width)?;
+            if len <= 55 {
+                return Err(DecodeError::NonCanonical);
+            }
+            let body = take(input, 1 + width, len)?;
+            Ok((Item::Bytes(body.to_vec()), 1 + width + len))
+        }
+        0xc0..=0xf7 => {
+            let len = (first - 0xc0) as usize;
+            let body = take(input, 1, len)?;
+            Ok((Item::List(decode_children(body)?), 1 + len))
+        }
+        _ => {
+            let width = (first - 0xf7) as usize;
+            let len = read_len(input, width)?;
+            if len <= 55 {
+                return Err(DecodeError::NonCanonical);
+            }
+            let body = take(input, 1 + width, len)?;
+            Ok((Item::List(decode_children(body)?), 1 + width + len))
+        }
+    }
+}
+
+fn read_len(input: &[u8], width: usize) -> Result<usize, DecodeError> {
+    let raw = take(input, 1, width)?;
+    let mut len = 0usize;
+    for byte in raw {
+        len = (len << 8) | *byte as usize;
+    }
+    Ok(len)
+}
+
+fn take(input: &[u8], offset: usize, len: usize) -> Result<&[u8], DecodeError> {
+    let end = offset.checked_add(len).ok_or(DecodeError::Truncated)?;
+    input.get(offset..end).ok_or(DecodeError::Truncated)
+}
+
+fn decode_children(mut body: &[u8]) -> Result<Vec<Item>, DecodeError> {
+    let mut items = Vec::new();
+    while !body.is_empty() {
+        let (item, used) = decode_at(body)?;
+        items.push(item);
+        body = &body[used..];
+    }
+    Ok(items)
 }
